@@ -464,6 +464,12 @@ def _merge_fast_enabled() -> bool:
     return os.environ.get("COSMOS3_MERGE_FAST", "1") != "0"
 
 
+@cache
+def _merge_fused_kernel_enabled() -> bool:
+    """Whether NPU merges use the fused Triton-Ascend span kernel."""
+    return os.environ.get("COSMOS3_MERGE_FUSED_KERNEL", "1") != "0"
+
+
 def _npu_row_perm(
     q_index: torch.Tensor, planned_tokens: int
 ) -> tuple[torch.Tensor, torch.Tensor | None, int, int]:
@@ -529,18 +535,21 @@ def _npu_merge_pass(
     q_index: torch.Tensor,
     identity_q: bool,
     first_pass: bool,
-) -> bool:
-    """GEN-order merge for NPU; returns False to fall back to the generic loop.
+    result: torch.Tensor | None = None,
+) -> tuple[bool, bool]:
+    """GEN-order merge for NPU; returns ``(handled, result_written)``.
 
     Every pass output is reordered into GEN row order once, so the merge below
     is contiguous and the final assembly is a plain copy (no second scatter).
+    When the fused Triton-Ascend kernel is available it performs the reorder,
+    FP32 recurrence and final bf16 write in one pass over the active span.
     """
     if acc.device.type != "npu" or not _merge_fast_enabled():
-        return False
+        return False, False
     if acc.dtype != torch.float32:
         # num_passes <= 2 keeps a bf16 accumulator: the fp32 temporaries this path
         # needs cost more than the scatter it replaces, so keep the generic merge.
-        return False
+        return False, False
     rows = acc.shape[0]
     if identity_q:
         if first_pass:
@@ -550,15 +559,40 @@ def _npu_merge_pass(
                 chunk = slice(start, start + MERGE_CHUNK_SIZE)
                 acc[chunk].copy_(out[chunk])
             acc_lse.copy_(lse)
-        else:
-            for start in range(0, rows, MERGE_CHUNK_SIZE):
-                chunk = slice(start, start + MERGE_CHUNK_SIZE)
-                _merge_fused_inplace(acc[chunk], acc_lse[chunk], out[chunk], lse[chunk])
-        return True
+            return True, False
+        if _merge_fused_kernel_enabled():
+            from .multiview_merge_npu import npu_merge_span
+
+            if npu_merge_span(
+                acc, acc_lse, out, lse, None, None, 0, rows, identity=True, seed=False, result=result
+            ):
+                return True, result is not None
+        for start in range(0, rows, MERGE_CHUNK_SIZE):
+            chunk = slice(start, start + MERGE_CHUNK_SIZE)
+            _merge_fused_inplace(acc[chunk], acc_lse[chunk], out[chunk], lse[chunk])
+        return True, False
     inv, covered, lo, span = _npu_row_perm(q_index, rows)
     if first_pass and covered is not None:
         # A partial seed must leave non-covered rows untouched: keep the scatter.
-        return False
+        return False, False
+    if _merge_fused_kernel_enabled():
+        from .multiview_merge_npu import npu_merge_span
+
+        final_result = result if result is not None and covered is None else None
+        if npu_merge_span(
+            acc,
+            acc_lse,
+            out,
+            lse,
+            inv,
+            covered,
+            lo,
+            span,
+            identity=False,
+            seed=first_pass,
+            result=final_result,
+        ):
+            return True, final_result is not None
     out_gen = out.index_select(0, inv)
     lse_gen = lse.index_select(0, inv)
     if covered is not None:
@@ -576,7 +610,7 @@ def _npu_merge_pass(
             chunk = slice(start, start + MERGE_CHUNK_SIZE)
             _merge_fused_inplace(acc_span[chunk], acc_lse_span[chunk], out_gen[chunk], lse_gen[chunk])
     del out_gen, lse_gen
-    return True
+    return True, False
 
 
 def _merge_pass(
@@ -654,6 +688,7 @@ def _maskless_attention_impl(
     # outputs with version counters.  Only the passes and the accumulators are
     # inference-mode temporaries.
     result = torch.empty_like(q)
+    result_written = False
     with torch.inference_mode():
         acc: torch.Tensor | None = None
         acc_lse: torch.Tensor | None = None
@@ -710,7 +745,18 @@ def _maskless_attention_impl(
             ):
                 del out, lse
                 continue
-            if _npu_merge_pass(acc, acc_lse, out, lse, q_index, identity_q, index == 0):
+            npu_handled, wrote_result = _npu_merge_pass(
+                acc,
+                acc_lse,
+                out,
+                lse,
+                q_index,
+                identity_q,
+                index == 0,
+                result[0] if index == num_passes - 1 else None,
+            )
+            if npu_handled:
+                result_written = result_written or wrote_result
                 del out, lse
                 continue
             if fused_merge:
@@ -751,7 +797,7 @@ def _maskless_attention_impl(
                         acc_lse.index_copy_(0, gather, merged_lse)
             del out, lse
         assert acc is not None
-        if not fused_merge:
+        if not fused_merge and not result_written:
             for start in range(0, planned_tokens, MERGE_CHUNK_SIZE):
                 chunk = slice(start, start + MERGE_CHUNK_SIZE)
                 result[0, chunk].copy_(acc[chunk])
