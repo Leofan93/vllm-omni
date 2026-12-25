@@ -288,6 +288,39 @@ def test_chunked_merge_is_exact_for_any_chunk_size(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.cpu
+def test_npu_row_perm_uses_active_span_for_partial_passes() -> None:
+    planned = 32
+    # A partial pass whose queries cover the contiguous GEN rows 16..23 in a
+    # permuted order: the mapping spans only those rows and needs no mask.
+    q_index = torch.tensor([20, 18, 23, 21, 19, 22, 17, 16], dtype=torch.int64)
+    inv, mask, lo, span = m._npu_row_perm(q_index, planned)
+    assert (lo, span) == (16, 8) and mask is None
+    assert inv.tolist() == [7, 6, 1, 4, 0, 3, 5, 2]
+
+    # A pass with holes inside its active span gets a covered mask over the
+    # span instead of expanding to all planned tokens.
+    q_index = torch.tensor([20, 18, 23], dtype=torch.int64)
+    inv, mask, lo, span = m._npu_row_perm(q_index, planned)
+    assert (lo, span) == (18, 6)
+    assert mask.tolist() == [True, False, True, False, False, True]
+    assert inv.tolist() == [1, 0, 0, 0, 0, 2]
+
+
+@pytest.mark.cpu
+def test_fused_inplace_merge_matches_merge_step() -> None:
+    generator = torch.Generator().manual_seed(9)
+    acc = torch.randn(17, 2, 8, generator=generator).to(torch.bfloat16).float()
+    acc_lse = torch.randn(17, 2, generator=generator)
+    out = torch.randn(17, 2, 8, generator=generator).to(torch.bfloat16)
+    lse = torch.randn(17, 2, generator=generator)
+    lse[:3] = float("-inf")
+    expected, expected_lse = m.merge_step(acc.clone(), acc_lse.clone(), out, lse)
+    m._merge_fused_inplace(acc, acc_lse, out, lse)
+    torch.testing.assert_close(acc, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(acc_lse, expected_lse, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.cpu
 def test_batch_two_rejected() -> None:
     spec = layout()
     num_und = sum(spec.caption_lengths)

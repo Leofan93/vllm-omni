@@ -464,33 +464,46 @@ def _merge_fast_enabled() -> bool:
     return os.environ.get("COSMOS3_MERGE_FAST", "1") != "0"
 
 
-def _npu_row_perm(q_index: torch.Tensor, planned_tokens: int) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Inverse permutation of a pass's ``q_index``, cached per plan tensor.
+def _npu_row_perm(
+    q_index: torch.Tensor, planned_tokens: int
+) -> tuple[torch.Tensor, torch.Tensor | None, int, int]:
+    """Inverse permutation of a pass's ``q_index`` over its active GEN span.
 
-    Returns ``(inv, mask)`` where ``inv[gen_row]`` is the pass position of that row
-    (0 for rows the pass does not cover) and ``mask`` marks covered rows (``None``
-    when the pass covers every row).  Reordering a pass's output into GEN order is
-    then one bf16 ``index_select`` (a fast gather) instead of an fp32 chunked
-    ``index_copy_`` scatter, and every later merge touches contiguous rows.
+    Returns ``(inv, mask, lo, span)`` where GEN rows ``[lo, lo + span)`` are the
+    only rows this pass can touch, ``inv[gen_row - lo]`` is the pass position of
+    that row (0 for uncovered holes inside the span), and ``mask`` marks covered
+    rows (``None`` when the span is fully covered).  Cross-view passes query only
+    the non-control half of the packed GEN rows; merging just that span instead
+    of expanding every pass to all ``planned_tokens`` cuts the merge gather and
+    elementwise work roughly in half.  The mapping is cached per plan tensor.
     """
     key = id(q_index)
     hit = _NPU_ROW_MAP_CACHE.get(key)
     if hit is not None and hit[0] is q_index:
-        return hit[1], hit[2]
+        return hit[1], hit[2], hit[3], hit[4]
     rows = q_index.numel()
     if rows == planned_tokens:
+        # A pass covering every GEN row (unique indices) needs no covered mask.
         inv = torch.empty(planned_tokens, dtype=torch.int64, device=q_index.device)
         inv[q_index] = torch.arange(rows, dtype=torch.int64, device=q_index.device)
         mask = None
+        lo, span = 0, planned_tokens
     else:
-        inv = torch.zeros(planned_tokens, dtype=torch.int64, device=q_index.device)
-        mask = torch.zeros(planned_tokens, dtype=torch.bool, device=q_index.device)
-        mask[q_index] = True
-        inv[q_index] = torch.arange(rows, dtype=torch.int64, device=q_index.device)
+        lo = int(q_index.min().item())
+        hi = int(q_index.max().item()) + 1
+        span = hi - lo
+        local = q_index - lo
+        inv = torch.zeros(span, dtype=torch.int64, device=q_index.device)
+        inv[local] = torch.arange(rows, dtype=torch.int64, device=q_index.device)
+        if span == rows:
+            mask = None
+        else:
+            mask = torch.zeros(span, dtype=torch.bool, device=q_index.device)
+            mask[local] = True
     if len(_NPU_ROW_MAP_CACHE) >= _NPU_ROW_MAP_CACHE_MAX:
         _NPU_ROW_MAP_CACHE.clear()
-    _NPU_ROW_MAP_CACHE[key] = (q_index, inv, mask)
-    return inv, mask
+    _NPU_ROW_MAP_CACHE[key] = (q_index, inv, mask, lo, span)
+    return inv, mask, lo, span
 
 
 def _merge_fused_inplace(
@@ -504,8 +517,8 @@ def _merge_fused_inplace(
     ``lse == -inf`` (not covered by this pass) keep their accumulator.
     """
     weight = torch.sigmoid(lse - acc_lse).unsqueeze(-1)
-    acc.copy_(torch.lerp(acc.float(), out.float(), weight))
-    acc_lse.copy_(torch.logaddexp(acc_lse, lse))
+    torch.lerp(acc, out.float(), weight, out=acc)
+    torch.logaddexp(acc_lse, lse, out=acc_lse)
 
 
 def _npu_merge_pass(
@@ -542,7 +555,7 @@ def _npu_merge_pass(
                 chunk = slice(start, start + MERGE_CHUNK_SIZE)
                 _merge_fused_inplace(acc[chunk], acc_lse[chunk], out[chunk], lse[chunk])
         return True
-    inv, covered = _npu_row_perm(q_index, rows)
+    inv, covered, lo, span = _npu_row_perm(q_index, rows)
     if first_pass and covered is not None:
         # A partial seed must leave non-covered rows untouched: keep the scatter.
         return False
@@ -550,16 +563,18 @@ def _npu_merge_pass(
     lse_gen = lse.index_select(0, inv)
     if covered is not None:
         lse_gen = lse_gen.masked_fill(~covered.unsqueeze(1), float("-inf"))
+    acc_span = acc[lo : lo + span]
+    acc_lse_span = acc_lse[lo : lo + span]
     if first_pass:
         # Chunked cast for the same reason as the identity branch above.
-        for start in range(0, rows, MERGE_CHUNK_SIZE):
+        for start in range(0, span, MERGE_CHUNK_SIZE):
             chunk = slice(start, start + MERGE_CHUNK_SIZE)
-            acc[chunk].copy_(out_gen[chunk])
-        acc_lse.copy_(lse_gen)
+            acc_span[chunk].copy_(out_gen[chunk])
+        acc_lse_span.copy_(lse_gen)
     else:
-        for start in range(0, rows, MERGE_CHUNK_SIZE):
+        for start in range(0, span, MERGE_CHUNK_SIZE):
             chunk = slice(start, start + MERGE_CHUNK_SIZE)
-            _merge_fused_inplace(acc[chunk], acc_lse[chunk], out_gen[chunk], lse_gen[chunk])
+            _merge_fused_inplace(acc_span[chunk], acc_lse_span[chunk], out_gen[chunk], lse_gen[chunk])
     del out_gen, lse_gen
     return True
 
