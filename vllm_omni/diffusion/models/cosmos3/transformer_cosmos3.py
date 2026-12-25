@@ -607,7 +607,14 @@ class Cosmos3GatedMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if gate.device.type == "npu":
+            from .npu_ops import swiglu_inplace
+
+            if swiglu_inplace(gate, up):
+                return self.down_proj(gate)
+        return self.down_proj(F.silu(gate) * up)
 
 
 # ---------------------------------------------------------------------------
